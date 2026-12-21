@@ -136,6 +136,56 @@ export function buildMerkleRoot(entries: MerkleLeaf[]): MerkleTree {
   return { root: level[0]!, leaves: levels[0]!, levels };
 }
 
+/**
+ * Extracts the bottom-up sorted-pair Merkle proof (sibling hashes) for a
+ * `(stellarPubkey, amount)` leaf from a tree built by {@link buildMerkleRoot}.
+ *
+ * Matches `contracts/vault/src/merkle.rs::verify_proof`: at each level where
+ * the node has a sibling, that sibling is appended; an odd promoted node adds
+ * no sibling at that level.
+ */
+export function getMerkleProof(
+  tree: MerkleTree,
+  stellarPubkey: string,
+  amount: bigint,
+): Buffer[] {
+  const target = leafHash(stellarPubkey, amount);
+  let idx = tree.leaves.findIndex((leaf) => leaf.equals(target));
+  if (idx === -1) {
+    throw new MerkleError(
+      `leaf for (${stellarPubkey}, ${amount}) is not present in the Merkle tree`,
+    );
+  }
+
+  const proof: Buffer[] = [];
+  for (let levelIdx = 0; levelIdx < tree.levels.length - 1; levelIdx++) {
+    const level = tree.levels[levelIdx]!;
+    const siblingIdx = idx % 2 === 0 ? idx + 1 : idx - 1;
+    if (siblingIdx < level.length) {
+      proof.push(level[siblingIdx]!);
+    }
+    idx = Math.floor(idx / 2);
+  }
+  return proof;
+}
+
+/**
+ * Verifies a sorted-pair Merkle proof for `(stellarPubkey, amount)` against
+ * `root`, mirroring `contracts/vault/src/merkle.rs::verify_proof`.
+ */
+export function verifyMerkleProof(
+  stellarPubkey: string,
+  amount: bigint,
+  proof: readonly Buffer[],
+  root: Buffer,
+): boolean {
+  let hash = leafHash(stellarPubkey, amount);
+  for (const sibling of proof) {
+    hash = hashSortedPair(hash, sibling);
+  }
+  return hash.equals(root);
+}
+
 /** Which side of a pair a sibling sits on. `'left'` folds as sha256(sibling || hash). */
 export type MerkleDirection = 'left' | 'right';
 
@@ -227,7 +277,7 @@ export function buildMerkleProof(
  * with `root` (default: the proof's own root). Direction-sensitive on purpose —
  * it is the check that the sibling path and its directions are consistent.
  */
-export function verifyMerkleProof(proof: MerkleProof, root: Buffer = proof.root): boolean {
+export function verifyMerkleProofPath(proof: MerkleProof, root: Buffer = proof.root): boolean {
   if (proof.siblings.length !== proof.directions.length) return false;
   let hash = proof.leaf;
   for (const [i, sibling] of proof.siblings.entries()) {

@@ -76,6 +76,11 @@ weekly `schedule` plus `workflow_dispatch`, with `CYCLE_POOL_AMOUNT` and
 Pass `dry_run: true` for a first run — it computes the manifest, dust remainder
 and Merkle root while skipping every ledger query and the relay.
 
+For a local token-based dry run that keeps the manifest outside the checkout,
+see [Running a local dry run](docs/local-dry-run.md). The complete
+`.github/splitstream.yml` field reference is in
+[Registry reference](docs/registry-reference.md).
+
 ## The count-based payout rule
 
 The single most important behavioural fact about this action. It is frozen, and
@@ -91,11 +96,21 @@ tracked repos, inside the cycle window.** That is the whole rule.
   denominator. Nothing weights an issue by difficulty.
 - Each distinct issue closed by a contributor's PRs increments their count
   exactly once, and counts are summed across every repo in the registry before
-  shares are computed.
+  shares are computed. GitHub handles are matched case-insensitively: mixed-case
+  spellings of a handle aggregate into one contributor, emitted under the
+  registry's canonical casing (registered) or the first-seen login casing
+  (unregistered).
+- An issue closed, reopened, and closed again within the same cycle counts
+  once — credited to the first merged PR that closed it. Issues that are still
+  open at cycle end (never closed by a merged PR with a closing keyword in the
+  window) never enter the counts.
 - Credit is attributed to the **PR author** (the PR closes the issue, the PR
   author did the work), not the issue author. PR authors missing from the
   registry are never paid; they are reported loudly so they can be added before
-  the next cycle.
+  the next cycle. The full list is also emitted as structured output
+  (`unregistered_contributors` — a sorted JSON array of `{ github, issues,
+  repos[] }`) and added to the job summary, alongside the existing warning
+  logs.
 
 The formula, applied in BigInt, never JS number:
 
@@ -129,10 +144,16 @@ GITHUB_TOKEN / ORACLE_SECRET ┘                                                
    queried for the boundary; `get_cycle_info(cycle_id)` is called only as a
    sanity check that the committed manifest's cycle actually landed on-chain.
    For cycle 0 (no committed manifest) and dry runs, the `since` input supplies
-   the boundary. One shared window for the whole org.
+   the boundary. One shared window for the whole org. A `since` earlier than
+   the last committed manifest's `generatedAt` is rejected — that window would
+   overlap the previous cycle and could double-count merged PRs. Dry-run
+   artifacts (`cycle-<id>.dry-run.json`) never advance the window.
 3. **Ingest** — for every repo in the registry, crawls merged PRs inside the
    window and matches GitHub closing keywords in PR bodies. Issue numbers are
    always resolved as owner/repo/issueNumber — numbers are only unique per repo.
+   A PR whose `updated_at` is later than `merged_at` has that timestamp recorded
+   as `bodyEditedAt` and produces a warning, because a post-merge body edit could
+   have added closing keywords and changed payout math.
 4. **Payouts** — the
    [count-based payout rule](#the-count-based-payout-rule) is applied per
    contributor. The leaf format is unchanged by that formula: the contract only
@@ -140,7 +161,8 @@ GITHUB_TOKEN / ORACLE_SECRET ┘                                                
    Two payout entries resolving to the same Stellar address fail the run before
    any tree is built — two leaves for one wallet would make that payee's claim
    ambiguous.
-5. **Manifest + Merkle** — the distribution manifest is written to
+5. **Manifest + Merkle** — the distribution manifest is written atomically
+   (temp file in the same directory, then rename) to
    `manifests/cycle-<id>.json` **before** any relay, so the on-chain root is
    always independently reproducible from a file in git history. An existing
    `cycle-<id>.json` is never rewritten with different content: a byte-identical
@@ -168,7 +190,7 @@ cycle, and payouts only to contributors who can prove their
 
 | Function | Auth | What it does |
 |---|---|---|
-| `initialize(admin, oracle, token)` | admin | One-time wiring of the dispute authority, the CI relay key and the token. |
+| `initialize(admin, oracle, token)` | admin | One-time wiring of the dispute authority, the CI relay key and a SEP-41 token contract; initialization rejects addresses that do not expose the token interface. |
 | `deposit(from, amount)` | `from` | Pulls pooled funds into the vault. |
 | `post_cycle_root(cycle_id, root, total_amount)` | oracle | The exact call `src/relay.ts` submits. Rejects re-posts and non-increasing cycle ids. |
 | `challenge_and_replace_root(cycle_id, new_root, new_total)` | admin | One correction during the 24h dispute window, before any claim. |
@@ -278,7 +300,10 @@ per-cycle configuration comes from repo variables:
 The workflow commits the generated manifest (`manifests/cycle-<id>.json`) as the
 audit trail and pushes it — the on-chain root must always be reproducible from
 git history. Manual runs can pass `dry_run: true` to self-test without touching
-the chain.
+the chain. Each run also uploads its generated manifest as an artifact for 90
+days. A dry run dispatched from an open PR's exact head commit posts or updates a
+comment with the computed cycle id, Merkle root, and dust remainder. The
+`malware_scan` dispatch input can be disabled only for a reviewed false positive.
 
 ## Action inputs & outputs
 
@@ -294,8 +319,9 @@ See [`action.yml`](action.yml) for the full reference. Key inputs:
 | `rpc_url` | no | Soroban RPC override; defaults from `network`. |
 | `manifest_dir` | no | Manifest output dir (default `manifests`). |
 | `malware_scan` | no | Scan the checkout for malware indicators before building the manifest and fail on high/critical findings (default `true`). |
+| `exclude_authors` | no | Optional comma-separated list of GitHub handles whose merged PRs are excluded from issue counts and the payout denominator (e.g. maintainer cleanup PRs). |
 
-Outputs: `cycle_id`, `manifest_path`, `merkle_root`, `dust_remainder`, `dry_run`.
+Outputs: `cycle_id`, `manifest_path`, `merkle_root`, `dust_remainder`, `dry_run`, `unregistered_contributors`.
 
 ### Secrets / environment
 
@@ -314,12 +340,19 @@ The action is the **producer** of this format; [splitstream-sdk-cli] consumes it
 
 ```json
 {
+  "version": 1,
   "cycleId": 4,
   "generatedAt": "2026-09-10T00:00:00Z",
   "poolAmount": "5000000000",
   "totalIssuesClosed": 4,
   "entries": [
-    { "github": "octocat", "stellar": "GABCD...", "issuesClosed": 3, "amount": "3750000000" }
+    {
+      "github": "octocat",
+      "stellar": "GABCD...",
+      "issuesClosed": 3,
+      "amount": "3750000000",
+      "proof": ["<hex-encoded-32-byte-sibling>"]
+    }
   ],
   "dustRemainder": "3",
   "merkleRoot": "hex-encoded-32-byte-root"
@@ -328,7 +361,17 @@ The action is the **producer** of this format; [splitstream-sdk-cli] consumes it
 
 All amounts are decimal strings (stroops). `totalIssuesClosed` is the sum of
 `entries[].issuesClosed` — the payout denominator. `dustRemainder` is always
-present — even when it is `"0"`.
+present — even when it is `"0"`. `version` is the manifest format version
+(currently `1`); new manifests always include it, and consumers must reject
+missing or unsupported versions. Manifests written before this field existed
+are still read as legacy v1 by cycle-window discovery. See the
+[manifest reference](docs/manifest-reference.md#format-version).
+
+Run `npm run verify:manifest` to validate committed
+`manifests/cycle-<id>.json` files and re-derive their Merkle roots. A successful
+check prints `OK` and exits `0`; a missing, malformed, unversioned/unsupported,
+or mismatched manifest prints `FAIL` and exits non-zero. Pass a cycle id (for
+example `npm run verify:manifest -- 4`) or a manifest path to check one file.
 
 ## Merkle leaf format
 
@@ -357,11 +400,15 @@ Proofs are generated from the same tree: `buildMerkleProof(entries, stellar,
 amount?)` returns the proven leaf, its index, the sibling path bottom-up, and a
 direction per sibling (`'left'` means the pair folds as
 `sha256(sibling || hash)`). `merkleProofForIndex(tree, index)` does the same for
-an already-built tree, and `verifyMerkleProof(proof)` folds the path back to the
-root. The sibling list is exactly the `proof: Vec<BytesN<32>>` that
+an already-built tree, and `verifyMerkleProofPath(proof)` folds the path back to
+the root using the recorded directions. The sibling list is exactly the
+`proof: Vec<BytesN<32>>` that
 `credit_claim(contributor, cycle_id, amount, proof)` takes; directions are extra
 metadata for consumers that verify without sorting. A promoted odd node has no
-sibling at its level, so that level contributes no entry.
+sibling at its level, so that level contributes no entry. For the
+contract-facing sorted-pair check, `getMerkleProof(tree, stellar, amount)`
+returns just the sibling list and `verifyMerkleProof(stellar, amount, proof,
+root)` folds it without needing directions.
 
 The cross-language golden test (`test/merkle.test.ts` +
 `test/fixtures/merkle.golden.json`) pins the leaf hash and tree roots; see
@@ -402,6 +449,7 @@ npm run check      # typecheck + unit tests + ncc build
 npm test           # unit tests only
 npm run test:integration  # gated testnet suite (skips unless gates are set)
 npm run typecheck
+npm run verify:manifest  # verify manifests/cycle-<id>.json roots
 npm run build      # ncc bundle -> dist/ (action runtime uses dist/index.js)
 
 # Soroban contract (Rust)

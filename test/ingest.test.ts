@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import { IngestError, extractClosingIssueRefs, findMergedPullRequests, type Octokit } from '../src/ingest.js';
+import {
+  IngestError,
+  extractClosingIssueRefs,
+  findMergedPullRequests,
+  ingestCycle,
+  type Octokit,
+} from '../src/ingest.js';
 import type { RepoRef } from '../schemas/splitstream.schema.js';
 
 interface StubPr {
@@ -7,25 +13,42 @@ interface StubPr {
   title: string;
   body: string | null;
   merged_at: string | null;
+  updated_at: string;
   user: { login: string } | null;
 }
 
-function pr(number: number, mergedAt: string | null, login = 'octocat'): StubPr {
+function pr(number: number, mergedAt: string | null, login = 'octocat', updatedAt?: string): StubPr {
   return {
     number,
     title: `PR ${number}`,
     body: 'Closes #1',
     merged_at: mergedAt,
+    updated_at: updatedAt ?? mergedAt ?? '2020-01-01T00:00:00Z',
     user: login === '' ? null : { login },
   };
 }
 
-/** Minimal Octokit stand-in: `paginate` returns the stub's PRs for the repo asked for. */
-function stubOctokit(prsByRepo: Record<string, StubPr[]>): Octokit {
+/**
+ * Minimal Octokit stand-in: `rest.pulls.list` serves the stub's PRs in
+ * updated-descending pages, honoring page/per_page, and records call params.
+ */
+function stubOctokit(
+  prsByRepo: Record<string, StubPr[]>,
+  calls: Array<Record<string, unknown>> = [],
+): Octokit {
   return {
-    paginate: async (_fn: unknown, params: { owner: string; repo: string }) =>
-      prsByRepo[`${params.owner}/${params.repo}`] ?? [],
-    rest: { pulls: { list: {} } },
+    rest: {
+      pulls: {
+        list: async (params: { owner: string; repo: string; page: number; per_page: number }) => {
+          calls.push({ ...params });
+          const all = [...(prsByRepo[`${params.owner}/${params.repo}`] ?? [])].sort((a, b) =>
+            b.updated_at.localeCompare(a.updated_at),
+          );
+          const start = (params.page - 1) * params.per_page;
+          return { data: all.slice(start, start + params.per_page) };
+        },
+      },
+    },
   } as unknown as Octokit;
 }
 
@@ -104,6 +127,21 @@ describe('findMergedPullRequests (cycle window)', () => {
     expect(result.prs.map((p) => p.number)).toEqual([2, 3]);
   });
 
+  it('includes a PR merged at exactly `since` and excludes one merged 1ms before it', async () => {
+    // Millisecond precision at the boundary: the window is half-open, so the
+    // exact `since` instant is inside the cycle and `since - 1ms` is outside.
+    const since = '2026-08-01T00:00:00.000Z';
+    const result = await window(
+      [
+        pr(1, '2026-07-31T23:59:59.999Z'), // 1ms before since — excluded
+        pr(2, since),                       // exactly since — included
+        pr(3, '2026-08-01T00:00:00.001Z'), // 1ms after since — included
+      ],
+      since,
+    );
+    expect(result.prs.map((p) => p.number)).toEqual([2, 3]);
+  });
+
   it('normalises equivalent instants written in different offsets', async () => {
     // 2026-08-01T02:00:00+02:00 === 2026-08-01T00:00:00Z — the same instant, so
     // the PR sits exactly on the boundary and must be included either way round.
@@ -134,5 +172,69 @@ describe('findMergedPullRequests (cycle window)', () => {
 
   it('fails loudly on an unparseable window boundary', async () => {
     await expect(window([pr(1, '2026-08-05T00:00:00Z')], 'yesterday')).rejects.toThrow(IngestError);
+  });
+
+  it('returns merged PRs in merged-time order regardless of API/repo order', async () => {
+    const result = await window(
+      [
+        pr(10, '2026-08-03T00:00:00Z', 'late'),
+        pr(11, '2026-08-02T00:00:00Z', 'early'),
+      ],
+      '2026-08-01T00:00:00Z',
+    );
+    expect(result.prs.map((p) => p.number)).toEqual([11, 10]);
+  });
+});
+
+describe('ingestCycle', () => {
+  it('only emits contributions for merged PRs with closing keywords', async () => {
+    const stub = stubOctokit({
+      'acme/app': [
+        { ...pr(1, '2026-08-02T00:00:00Z'), body: 'Closes #1' },
+        { ...pr(2, '2026-08-02T00:00:00Z'), body: 'related to #2' }, // plain mention, not closed
+        { ...pr(3, null), body: 'Closes #3' }, // closed without merging
+      ],
+    });
+    const cycle = await ingestCycle(stub, REPOS, '2026-08-01T00:00:00Z');
+    expect(cycle.mergedPrCount).toBe(2);
+    expect(cycle.contributions).toHaveLength(1);
+    expect(cycle.contributions[0]).toMatchObject({
+      prNumber: 1,
+      prAuthor: 'octocat',
+      issueNumber: 1,
+    });
+  });
+
+  it('stops paging once a full page predates the window (updated-desc order)', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    // 150 PRs all merged/updated before the window: only the first page of
+    // 100 should be fetched, never the second.
+    const old = Array.from({ length: 150 }, (_, i) => pr(i + 1, '2026-07-01T00:00:00Z'));
+    const result = await findMergedPullRequests(
+      stubOctokit({ 'acme/app': old }, calls),
+      REPOS,
+      '2026-08-01T00:00:00Z',
+    );
+    expect(result.prs).toEqual([]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ state: 'closed', sort: 'updated', direction: 'desc', page: 1 });
+  });
+
+  it('keeps paging while a page touches the boundary, dropping no in-window PR', async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    // Page 1: 100 PRs updated exactly at the boundary (merged before it).
+    // Page 2: one PR merged inside the window. Boundary equality must not
+    // stop the crawl early.
+    const boundary = Array.from({ length: 100 }, (_, i) =>
+      pr(i + 1, '2026-07-15T00:00:00Z', 'octocat', '2026-08-01T00:00:00Z'),
+    );
+    const inWindow = pr(101, '2026-08-01T00:00:00Z', 'octocat', '2026-08-01T00:00:00Z');
+    const result = await findMergedPullRequests(
+      stubOctokit({ 'acme/app': [...boundary, inWindow] }, calls),
+      REPOS,
+      '2026-08-01T00:00:00Z',
+    );
+    expect(calls).toHaveLength(2);
+    expect(result.prs.map((p) => p.number)).toEqual([101]);
   });
 });
